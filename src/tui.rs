@@ -105,6 +105,9 @@ pub fn run(
         app.spawn_full_walk();
     }
     app.refresh();
+    if let Some(outcome) = app.wait_briefly_for_auto_jump() {
+        return Ok(outcome);
+    }
     // cwd 已被删（物理 getcwd 失败回落 home）：让用户知道为什么不在原目录
     if std::env::current_dir().is_err() {
         app.set_status("original directory no longer exists; starting from HOME".into());
@@ -314,6 +317,10 @@ struct App {
 const MAX_ROWS: usize = 200;
 /// 项目索引查询结果缓存上限，防止长会话随便记下所有 query。
 const MAX_RES_CACHE: usize = 64;
+/// 查询模式下进入 TUI 前短暂等待全树扫描的宽限期：
+/// 能在宽限内完成就自动跳转/带着完整结果开界面，避免进入 alternate screen 又立刻退出闪一下；
+/// 超过宽限仍未扫完则先开 TUI，后台扫描继续。
+const PRE_TUI_SCAN_GRACE: Duration = Duration::from_millis(150);
 
 impl App {
     // ---------- 后台任务 ----------
@@ -369,6 +376,28 @@ impl App {
             };
             let _ = tx.send(out);
         });
+    }
+
+    /// 进入 TUI 前短暂等待后台扫描/项目查询；若在这段宽限内已经可以自动秒跳，
+    /// 直接返回跳转结果（不进入 alternate screen，不闪屏）。
+    fn wait_briefly_for_auto_jump(&mut self) -> Option<Outcome> {
+        if self.pool_complete || self.query.is_empty() {
+            return None;
+        }
+        let deadline = Instant::now() + PRE_TUI_SCAN_GRACE;
+        loop {
+            if let Some(outcome) = self.absorb_background() {
+                return Some(outcome);
+            }
+            if self.pool_complete {
+                return None;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            std::thread::sleep((deadline - now).min(Duration::from_millis(5)));
+        }
     }
 
     /// 吸收后台结果；全树就绪且查询未动过时按旧语义自动秒跳。
