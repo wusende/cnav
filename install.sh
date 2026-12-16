@@ -6,7 +6,7 @@
 #
 # Remote install from GitHub Releases (no Rust toolchain needed):
 #   curl -fsSL https://raw.githubusercontent.com/wusende/cnav/main/install.sh | bash
-#   curl -fsSL https://raw.githubusercontent.com/wusende/cnav/main/install.sh | bash -s -- --version v0.2.0
+#   curl -fsSL https://raw.githubusercontent.com/wusende/cnav/main/install.sh | bash -s -- --version v0.2.1
 #
 # Options:
 #   --prefix DIR       Install directory (default: $CNAV_PREFIX or ~/.local/bin)
@@ -41,7 +41,7 @@ Install cnav into a local bin directory.
 Usage:
   ./install.sh [--prefix DIR] [--no-build]
   curl -fsSL https://raw.githubusercontent.com/wusende/cnav/main/install.sh | bash
-  curl -fsSL https://raw.githubusercontent.com/wusende/cnav/main/install.sh | bash -s -- --version v0.2.0
+  curl -fsSL https://raw.githubusercontent.com/wusende/cnav/main/install.sh | bash -s -- --version v0.2.1
 
 Options:
   --prefix DIR       Install directory (default: $CNAV_PREFIX or ~/.local/bin)

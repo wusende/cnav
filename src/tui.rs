@@ -320,7 +320,7 @@ const MAX_RES_CACHE: usize = 64;
 /// 查询模式下进入 TUI 前短暂等待全树扫描的宽限期：
 /// 能在宽限内完成就自动跳转/带着完整结果开界面，避免进入 alternate screen 又立刻退出闪一下；
 /// 超过宽限仍未扫完则先开 TUI，后台扫描继续。
-const PRE_TUI_SCAN_GRACE: Duration = Duration::from_millis(150);
+const PRE_TUI_SCAN_GRACE: Duration = Duration::from_millis(200);
 
 impl App {
     // ---------- 后台任务 ----------
