@@ -1,0 +1,209 @@
+# 手机 SSH（Termius 等）目录跳转。被 ~/.zshrc 末尾 source。
+#
+# 只需要记一个命令：c
+#   c            浏览模式：列出子目录，数字下钻、`..` 上级、回车停在这里（可以连着走多层）
+#   c watch      4 层内按目录名匹配（不在 ~ 下时改从 ~ 找）；找不到就自动去 res 项目索引里找
+#   c repo/apps  含 / 或 ~ 的写法当路径，直接进
+#
+# 设计取舍：不引入第二套命令（zoxide 的 j 之类）——和 c 解决同一个问题，
+# 多一个名字就多一份心智负担。不依赖 Tab/Ctrl/方向键，手机上难按。
+
+# 每次 cd 自动压栈，`cd -1` 可回上一个目录
+setopt auto_pushd pushd_ignore_dups
+# 单次 TAB 直接弹补全菜单（zsh 默认要按两次）
+setopt auto_menu auto_list
+
+# ta：一个常驻会话，断线重连回来还在原来的目录
+alias ta='tmux new -A -s main'
+
+# res 项目索引查找（c 的兜底），输出选中的项目路径
+_c_from_res() {
+    local q=$1 j
+    (( $+commands[res] )) || return 1
+    j=$(res find "$q" --json 2>/dev/null) || return 1
+    local -a ids=("${(@f)$(jq -r '.items[] | select(.type=="project") | .id' <<<"$j")}")
+    ids=("${(@)ids:#}")
+    (( $#ids )) || return 1
+
+    local id
+    if (( $#ids == 1 )); then
+        id=$ids[1]
+    else
+        # 最高分唯一且项目名以关键词开头 → 直接跳，不问
+        local top
+        top=$(jq -r '[.items[] | select(.type=="project")] as $p
+                     | ($p | map(.score) | max) as $m
+                     | ($p | map(select(.score==$m))) as $t
+                     | if ($t|length)==1 then "\($t[0].id)|\($t[0].name)" else "" end' <<<"$j")
+        if [[ -n $top ]]; then
+            local tname=${top#*|}
+            [[ ${tname:l} == ${q:l}* ]] && id=${top%%|*}
+        fi
+        if [[ -z $id ]]; then
+            local -a lines
+            lines=("${(@f)$(jq -r '.items[] | select(.type=="project") | "\(.name)\t\(.id)\t\(.summary // "")"' <<<"$j" | command head -12)}")
+            local i=1 line name summary
+            for line in "${lines[@]}"; do
+                IFS=$'\t' read -r name id summary <<<"$line"
+                printf '  %2d) %-22s %s\n' $i "$name" "${summary[1,46]}" >&2
+                (( i++ ))
+            done
+            local n
+            read -r "n?  编号 + 回车 (直接回车取消)> " || return 1
+            [[ -z $n ]] && return 1
+            if [[ $n != <-> ]] || (( n < 1 || n > $#lines )); then
+                print -u2 "无效编号: $n"; return 1
+            fi
+            IFS=$'\t' read -r name id summary <<<"${lines[$n]}"
+        fi
+    fi
+
+    local dest
+    dest=$(res get "$id" --json 2>/dev/null | jq -r '.fields.path // empty')
+    [[ -z $dest ]] && return 1
+    print -r -- "${dest/#\~/$HOME}"
+}
+
+# 浏览模式：循环下钻，直到回车退出。cwd 随每次选择同步，Ctrl-C 也留在当前层。
+_c_browse() {
+    local dir=$PWD line n i total
+    local -a subs shown
+    while true; do
+        builtin cd -- "$dir" 2>/dev/null || { print -u2 "进不去: $dir"; dir=$PWD }
+        subs=()
+        while IFS= read -r line; do subs+=("$line"); done < \
+            <(/usr/bin/find "$dir" -mindepth 1 -maxdepth 1 -type d -not -name '.*' -printf '%f\n' 2>/dev/null | command sort)
+        print -P "%F{cyan}${dir/#$HOME/~}%f"
+        total=$#subs
+        if (( total == 0 )); then
+            print -u2 "  (这里没有子目录)"
+            shown=()
+        else
+            shown=("${(@)subs[1,12]}")
+            i=1
+            for line in "${shown[@]}"; do printf '  %2d) %s\n' $i "$line"; (( i++ )); done
+            (( total > 12 )) && print -u2 "  … 共 $total 个，只列前 12（可直接敲名字过滤）"
+        fi
+        read -r "n?  数字 / 名字 / .. 上级 / 回车停在这里 > " || break
+        case $n in
+            '')   break ;;
+            '..') dir=${dir:h}; [[ -z $dir ]] && dir=/ ;;
+            <->)  if (( n >= 1 && n <= $#shown )); then
+                      dir="$dir/${shown[$n]}"
+                  else
+                      print -u2 "  没有第 $n 项"
+                  fi ;;
+            *)    c "$n"; dir=$PWD ;;   # 敲名字等同一次性搜索
+        esac
+    done
+    builtin cd -- "$dir" 2>/dev/null
+    print -P "%F{green}→ $PWD%f"
+}
+
+c() {
+    local q="$*"
+
+    if [[ -z $q ]]; then
+        _c_browse
+        return
+    fi
+
+    if [[ -n $q && -d $q ]]; then
+        builtin cd -- "$q" && print -P "%F{green}→ $PWD%f"
+        return
+    fi
+
+    local -a cands
+    local line
+    if [[ -n $q ]]; then
+        # 搜索基点：在 home 之外（/、/tmp、/etc…）时不搜系统目录，改从 home 找
+        local base=$PWD
+        [[ ${PWD}/ == ${HOME}/* ]] || base=$HOME
+        # 只看目录名（不做全路径匹配），按层级浅→深；关键词以 . 开头时才进隐藏目录
+        local -a skiphidden=()
+        [[ $q != .* ]] && skiphidden=(-name '.*' -o)
+        while IFS= read -r line; do
+            cands+=("$line")
+        done < <(/usr/bin/find "$base" -mindepth 1 -maxdepth 4 -type d \
+                     \( $skiphidden -name node_modules -o -name .venv -o -name __pycache__ \) -prune -o \
+                     -type d -iname "*${q}*" -printf '%P\n' 2>/dev/null \
+                 | awk -v q="$q" '{ p=$0; n=p; sub(/.*\//,"",n)
+                       t=p; d=gsub(/\//,"/",t)+1
+                       l=tolower(n); ql=tolower(q)
+                       r = (l==ql) ? 0 : ((index(l,ql)==1) ? 1 : 2)
+                       print r"\t"d"\t"p }' \
+                 | command sort -k1,1n -k2,2n -k3,3 | command cut -f3-)
+        cands=("${(@)cands:#}")
+        if (( $#cands == 0 )); then
+            local dest
+            dest=$(_c_from_res "$q")
+            if [[ -n $dest ]]; then
+                builtin cd -- "$dest" && print -P "%F{green}→ $PWD%f"
+                return
+            fi
+            print -u2 "没找到目录: $q"
+            return 1
+        fi
+    else
+        while IFS= read -r line; do
+            cands+=("$line")
+        done < <(/usr/bin/find . -mindepth 1 -maxdepth 1 -type d -not -name '.*' -printf '%P\n' 2>/dev/null | command sort)
+        cands=("${(@)cands:#}")
+        if (( $#cands == 0 )); then
+            print -u2 "这里没有子目录"
+            return 1
+        fi
+    fi
+
+    # 目录名与关键词完全一致时只认这些，其余「包含」匹配一律不列
+    if [[ -n $q ]]; then
+        local -a exact=()
+        for line in "${cands[@]}"; do
+            [[ ${line:t:l} == ${q:l} ]] && exact+=("$line")
+        done
+        if (( $#exact == 1 )); then
+            builtin cd -- "${base}/${exact[1]}" && print -P "%F{green}→ $PWD%f"
+            return
+        fi
+        (( $#exact > 1 )) && {
+            # 同名多处：只留路径最浅的那一层，深层的版本不列
+            local -a tier=()
+            local mind=999 d
+            for line in "${exact[@]}"; do
+                d=${line//[^\/]/}
+                (( ${#d} + 1 < mind )) && mind=$(( ${#d} + 1 ))
+            done
+            for line in "${exact[@]}"; do
+                d=${line//[^\/]/}
+                (( ${#d} + 1 == mind )) && tier+=("$line")
+            done
+            cands=("${tier[@]}")
+        }
+    fi
+
+    # 只有一个候选就不必再问
+    if (( $#cands == 1 )); then
+        builtin cd -- "${base:-.}/${cands[1]}" && print -P "%F{green}→ $PWD%f"
+        return
+    fi
+
+    local total=$#cands
+    if (( total > 12 )); then
+        cands=("${(@)cands[1,12]}")
+        print -u2 "(共 $total 个匹配，只列前 12 个；加长关键词缩小范围)"
+    fi
+
+    local i=1
+    for line in "${cands[@]}"; do
+        printf '  %2d) %s\n' $i "$line"
+        (( i++ ))
+    done
+    local n
+    read -r "n?  编号 + 回车 (直接回车取消)> " || return 1
+    [[ -z $n ]] && return 0
+    if [[ $n != <-> ]] || (( n < 1 || n > $#cands )); then
+        print -u2 "无效编号: $n"
+        return 1
+    fi
+    builtin cd -- "${base:-.}/${cands[$n]}" && print -P "%F{green}→ $PWD%f"
+}
