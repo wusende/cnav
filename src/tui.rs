@@ -81,7 +81,6 @@ pub fn run(
         query,
         hist,
         browsing,
-        query_touched: false,
         rows: Vec::new(),
         sel: 0,
         res_cache: Default::default(),
@@ -279,8 +278,6 @@ struct App {
     /// 无参数启动的会话；纯数字查询在此模式下保留浏览列表、按序号下钻。
     /// 搜索会话里把查询删空 = 回到浏览会话（显示与行为一致，luna/haiku 评审）
     browsing: bool,
-    /// 用户改过查询词 → 后台全树就绪后不自动秒跳
-    query_touched: bool,
     rows: Vec<Row>,
     sel: usize,
     res_cache: std::collections::HashMap<String, Vec<Project>>,
@@ -371,8 +368,8 @@ impl App {
         });
     }
 
-    /// 吸收后台结果；全树就绪且查询未动过时按旧语义自动秒跳。
-    /// 自动跳规则：精确匹配最浅层唯一 → 跳；无精确且打分候选唯一 → 跳（旧 cands==1）。
+    /// 吸收后台结果。进入 TUI 后不再自动跳转，避免界面闪一下；
+    /// 精确秒跳只保留在 main 的同步入口（已存在路径 / 第一层唯一精确匹配）。
     fn absorb_background(&mut self) -> Option<Outcome> {
         if let Some(rx) = &self.walk_rx {
             match rx.try_recv() {
@@ -400,27 +397,6 @@ impl App {
                             })
                             .collect();
                         self.pool = pool;
-                        if !self.query_touched && !self.query.is_empty() {
-                            // 旧语义还原（haiku 评审：规则别只看总候选数）
-                            let auto = match score::shallowest_exact(&self.pool, &self.query) {
-                                exacts if exacts.len() == 1 => Some(self.base.join(exacts[0])),
-                                exacts if exacts.is_empty() => {
-                                    // 无精确匹配 → 打分候选唯一 → 跳
-                                    let (hits, total) = score::score_all_with_total(
-                                        &self.pool,
-                                        &self.query,
-                                        &self.hist,
-                                        Some(1),
-                                    );
-                                    (total == 1 && hits.len() == 1)
-                                        .then(|| self.base.join(&hits[0].rel))
-                                }
-                                _ => None, // 精确多层 → 列表里挑（浅层在前）
-                            };
-                            if let Some(p) = auto {
-                                return Some(Outcome::Path(p));
-                            }
-                        }
                         self.refresh_keep_sel();
                         self.background_changed = true;
                     }
@@ -448,13 +424,6 @@ impl App {
                     }
                     self.res_cache.insert(q.clone(), projects);
                     if q == self.query {
-                        // 旧 _c_from_res 语义：项目索引里只有一个项目 → 直接跳，不问（查询没动过时）
-                        let cached = self.res_cache.get(&q).cloned().unwrap_or_default();
-                        if !self.query_touched && cached.len() == 1 {
-                            if let Some(path) = cached[0].path.clone() {
-                                return Some(Outcome::Path(path));
-                            }
-                        }
                         self.refresh_keep_sel();
                     }
                     self.background_changed = true;
@@ -689,8 +658,6 @@ impl App {
         mods: crossterm::event::KeyModifiers,
     ) -> Option<Outcome> {
         use crossterm::event::{KeyCode as K, KeyModifiers as M};
-        // Any key interaction cancels a pending background auto-jump.
-        self.query_touched = true;
         // 帮助层优先吃按键
         if self.help_open {
             match (code, mods) {
@@ -708,7 +675,6 @@ impl App {
             (K::Char('?'), M::NONE) => self.help_open = true,
             (K::Char('u'), M::CONTROL) => {
                 self.query.clear();
-                self.query_touched = true;
                 if !self.browsing {
                     // 与 Backspace 删空一致：清空搜索回到浏览会话
                     self.browsing = true;
@@ -720,7 +686,6 @@ impl App {
             (K::Enter, _) => return self.on_enter(),
             (K::Backspace, _) => {
                 if self.query.pop().is_some() {
-                    self.query_touched = true;
                     if self.query.is_empty() && !self.browsing {
                         // 搜索会话删空 = 回到浏览会话：显示与行为保持一致（luna/haiku 评审）
                         self.browsing = true;
@@ -732,7 +697,6 @@ impl App {
             }
             (K::Char(c), m) if m.is_empty() || m == M::SHIFT => {
                 self.query.push(c);
-                self.query_touched = true;
                 self.refresh();
             }
             _ => {}

@@ -28,6 +28,14 @@ cnav init fish | source     # ~/.config/fish/config.fish
 
 From source: `./install.sh` (or `cargo install --path .`).
 
+Uninstall (removes the binary and shell integration; user data is kept unless `--purge`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/wusende/cnav/main/install.sh \
+  | bash -s -- --uninstall
+# also remove state/config: add --purge
+```
+
 If GitHub is unreachable, use a GitHub mirror. `curl` honors standard `HTTPS_PROXY`
 settings; or use `gh-proxy.com` directly:
 
@@ -53,7 +61,7 @@ c watch         Search and filter directories up to 4 levels deep
 c repo/apps     Jump directly to an existing path
 ```
 
-A unique exact search match jumps immediately without opening the UI.
+A unique exact match in the first level jumps immediately without opening the UI.
 
 Keys: `Enter` open highlighted, `number+Enter` open nth item, `Backspace` delete
 character or go up when empty, `Esc` stay, `Ctrl-C` cancel, `?` help.

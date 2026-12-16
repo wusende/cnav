@@ -16,6 +16,8 @@
 #   --no-build         Local mode: use existing target/release/cnav without rebuilding
 #   --shell SHELL      Shell to initialize: bash|zsh|fish|none (default: auto-detect)
 #   --no-shell-init    Do not modify shell config
+#   --uninstall        Remove cnav and its shell integration
+#   --purge            With --uninstall: also remove cnav state/config data
 #   -h, --help         Show this help
 #
 # Environment:
@@ -29,6 +31,8 @@ BASE_URL="${CNAV_BASE_URL:-https://github.com}"
 MODE=auto
 DO_BUILD=1
 SHELL_OPT=auto
+DO_UNINSTALL=0
+DO_PURGE=0
 
 usage() {
   cat <<'EOF'
@@ -47,6 +51,8 @@ Options:
   --no-build         Local mode: use existing target/release/cnav without rebuilding
   --shell SHELL      Shell to initialize: bash|zsh|fish|none (default: auto-detect)
   --no-shell-init    Do not modify shell config
+  --uninstall        Remove cnav and its shell integration
+  --purge            With --uninstall: also remove cnav state/config data
   -h, --help         Show this help
 
 Environment:
@@ -68,12 +74,19 @@ while [ $# -gt 0 ]; do
       shift 2
       ;;
     --no-shell-init) SHELL_OPT=none; shift ;;
+    --uninstall) DO_UNINSTALL=1; shift ;;
+    --purge) DO_PURGE=1; shift ;;
     --from-release) MODE=release; shift ;;
     --no-build) DO_BUILD=0; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown arg: $1" >&2; echo "Try --help for usage." >&2; exit 2 ;;
   esac
 done
+
+if [ "$DO_PURGE" -eq 1 ] && [ "$DO_UNINSTALL" -eq 0 ]; then
+  echo "error: --purge requires --uninstall" >&2
+  exit 2
+fi
 
 SCRIPT_DIR=""
 if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
@@ -94,9 +107,88 @@ print_init_examples() {
   echo '  fish: cnav init fish | source'
 }
 
+quote_sh() {
+  local s="$1"
+  s=${s//\'/\'\\\'\'}
+  printf "'%s'" "$s"
+}
+
+write_shell_block() {
+  local rc_file="$1"
+  local block="$2"
+  local tmp
+  mkdir -p "$(dirname "$rc_file")"
+  tmp="$(mktemp "${TMPDIR:-/tmp}/cnav-rc.XXXXXX")"
+  if [ -f "$rc_file" ]; then
+    awk '
+      /^# >>> cnav shell integration >>>$/ { in_block = 1; next }
+      /^# <<< cnav shell integration <<<$/ { in_block = 0; next }
+      !in_block { print }
+    ' "$rc_file" > "$tmp"
+  fi
+  printf '%s\n' "$block" >> "$tmp"
+  cat "$tmp" > "$rc_file"
+  rm -f "$tmp"
+}
+
+remove_shell_integration() {
+  local rc_file="$1"
+  [ -f "$rc_file" ] || return 0
+  if ! grep -qF 'cnav shell integration' "$rc_file" &&
+     ! grep -Fxq 'eval "$(cnav init bash)"' "$rc_file" &&
+     ! grep -Fxq 'eval "$(cnav init zsh)"' "$rc_file" &&
+     ! grep -Fxq 'cnav init fish | source' "$rc_file"; then
+    return 0
+  fi
+  local tmp
+  tmp="$(mktemp "${TMPDIR:-/tmp}/cnav-rc.XXXXXX")"
+  awk '
+    /^# >>> cnav shell integration >>>$/ { in_block = 1; next }
+    /^# <<< cnav shell integration <<<$/ { in_block = 0; next }
+    in_block { next }
+    $0 == "eval \"$(cnav init bash)\"" { next }
+    $0 == "eval \"$(cnav init zsh)\"" { next }
+    $0 == "cnav init fish | source" { next }
+    { print }
+  ' "$rc_file" > "$tmp"
+  cat "$tmp" > "$rc_file"
+  rm -f "$tmp"
+  echo "✓ removed shell integration from $rc_file"
+}
+
+uninstall_cnav() {
+  local bin="$PREFIX/cnav"
+  if [ -e "$bin" ] || [ -L "$bin" ]; then
+    rm -f "$bin"
+    echo "✓ removed: $bin"
+  else
+    echo "Not installed: $bin"
+  fi
+
+  remove_shell_integration "$HOME/.bashrc"
+  remove_shell_integration "${ZDOTDIR:-$HOME}/.zshrc"
+  remove_shell_integration "${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish"
+
+  local state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/cnav"
+  local config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/cnav"
+  if [ "$DO_PURGE" -eq 1 ]; then
+    rm -rf "$state_dir" "$config_dir"
+    echo "✓ removed user data: $state_dir, $config_dir"
+  else
+    echo "Kept user data (use --purge to remove): $state_dir, $config_dir"
+  fi
+  echo "Restart your shell or source your shell rc file to finish."
+}
+
+if [ "$DO_UNINSTALL" -eq 1 ]; then
+  uninstall_cnav
+  exit 0
+fi
+
 setup_shell() {
   local shell_name="$SHELL_OPT"
-  local rc_file init_line
+  local rc_file init_line path_line block prefix_q
+  local marker_start='# >>> cnav shell integration >>>'
 
   if [ "$shell_name" = auto ]; then
     shell_name="$(basename "${SHELL:-}")"
@@ -108,18 +200,22 @@ setup_shell() {
     esac
   fi
 
+  prefix_q="$(quote_sh "$PREFIX")"
   case "$shell_name" in
     bash)
       rc_file="$HOME/.bashrc"
       init_line='eval "$(cnav init bash)"'
+      path_line="export PATH=$prefix_q:\"\$PATH\""
       ;;
     zsh)
       rc_file="${ZDOTDIR:-$HOME}/.zshrc"
       init_line='eval "$(cnav init zsh)"'
+      path_line="export PATH=$prefix_q:\"\$PATH\""
       ;;
     fish)
       rc_file="${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish"
       init_line='cnav init fish | source'
+      path_line="fish_add_path $prefix_q"
       ;;
     none)
       echo "Skipped shell initialization."
@@ -135,19 +231,24 @@ setup_shell() {
       ;;
   esac
 
-  if [ -f "$rc_file" ] && grep -qF "$init_line" "$rc_file"; then
+  block="$(printf '%s\n%s\n%s\n%s' \
+    "$marker_start" "$path_line" "$init_line" '# <<< cnav shell integration <<<')"
+
+  local had_block=0
+  if [ -f "$rc_file" ] && grep -qF "$marker_start" "$rc_file"; then
+    had_block=1
+  fi
+
+  if [ -f "$rc_file" ] && grep -Fqx "$path_line" "$rc_file" && grep -Fqx "$init_line" "$rc_file"; then
     echo "✓ $shell_name shell integration already configured: $rc_file"
   else
-    mkdir -p "$(dirname "$rc_file")"
-    if [ -s "$rc_file" ]; then
-      printf '\n' >> "$rc_file"
+    write_shell_block "$rc_file" "$block"
+    if [ "$had_block" -eq 1 ]; then
+      echo "✓ $shell_name shell integration updated: $rc_file"
+    else
+      echo "✓ $shell_name shell integration added: $rc_file"
     fi
-    {
-      echo '# >>> cnav shell integration >>>'
-      echo "$init_line"
-      echo '# <<< cnav shell integration <<<'
-    } >> "$rc_file"
-    echo "✓ $shell_name shell integration added: $rc_file"
+    echo "  PATH entry added for $PREFIX"
   fi
   echo "Current shell ($shell_name) is initialized. Restart your shell or run: source \"$rc_file\""
   echo "To initialize another shell, add the matching line manually:"
