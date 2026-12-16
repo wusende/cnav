@@ -28,13 +28,19 @@ cnav init fish | source     # ~/.config/fish/config.fish
 
 From source: `./install.sh` (or `cargo install --path .`).
 
-If GitHub is unreachable, use a GitHub proxy/mirror. `curl` honors standard
-`HTTPS_PROXY` settings; or point `CNAV_BASE_URL` at a reverse proxy that prefixes full
-URLs (`https://<mirror>/https://github.com/...`):
+If GitHub is unreachable, use a GitHub mirror. `curl` honors standard `HTTPS_PROXY`
+settings; or use `gh-proxy.com` directly:
 
 ```bash
-curl -fsSL https://<mirror>/https://raw.githubusercontent.com/wusende/cnav/main/install.sh \
-  | CNAV_BASE_URL="https://<mirror>/https://github.com" bash
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/wusende/cnav/main/install.sh \
+  | CNAV_BASE_URL="https://gh-proxy.com/https://github.com" bash
+```
+
+Alternative mirror `ghfast.top`:
+
+```bash
+curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/wusende/cnav/main/install.sh \
+  | CNAV_BASE_URL="https://ghfast.top/https://github.com" bash
 ```
 
 The mirror must serve both raw files and release downloads; checksum verification still runs.
