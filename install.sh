@@ -6,7 +6,7 @@
 #
 # Remote install from GitHub Releases (no Rust toolchain needed):
 #   curl -fsSL https://raw.githubusercontent.com/wusende/cnav/main/install.sh | bash
-#   curl -fsSL https://raw.githubusercontent.com/wusende/cnav/main/install.sh | bash -s -- --version v0.2.1
+#   curl -fsSL https://raw.githubusercontent.com/wusende/cnav/main/install.sh | bash -s -- --version v0.2.2
 #
 # Options:
 #   --prefix DIR       Install directory (default: $CNAV_PREFIX or ~/.local/bin)
@@ -41,7 +41,7 @@ Install cnav into a local bin directory.
 Usage:
   ./install.sh [--prefix DIR] [--no-build]
   curl -fsSL https://raw.githubusercontent.com/wusende/cnav/main/install.sh | bash
-  curl -fsSL https://raw.githubusercontent.com/wusende/cnav/main/install.sh | bash -s -- --version v0.2.1
+  curl -fsSL https://raw.githubusercontent.com/wusende/cnav/main/install.sh | bash -s -- --version v0.2.2
 
 Options:
   --prefix DIR       Install directory (default: $CNAV_PREFIX or ~/.local/bin)
@@ -290,7 +290,9 @@ os="$(uname -s)"
 arch="$(uname -m)"
 
 case "$os" in
-  Linux)  os_part="unknown-linux-gnu" ;;
+  # Prefer the static musl build so the binary runs regardless of the host
+  # glibc version.
+  Linux)  os_part="unknown-linux-musl" ;;
   Darwin) os_part="apple-darwin" ;;
   *) echo "error: unsupported OS: $os (supported: Linux, macOS)" >&2; exit 1 ;;
 esac

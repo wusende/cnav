@@ -23,8 +23,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Build on 22.04 so the glibc floor stays old enough for Debian 12 /
-          # Ubuntu 22.04.
+          # Linux releases are statically linked against musl so they do not
+          # depend on the host glibc version.
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-musl
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+          # Keep gnu builds as a fallback for older installers that still
+          # request the *-unknown-linux-gnu asset names. Build on 22.04 so the
+          # glibc floor stays old enough for Debian 12 / Ubuntu 22.04.
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
           - os: ubuntu-24.04-arm
