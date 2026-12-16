@@ -3,11 +3,13 @@ name = "cnav"
 version = "0.2.1"
 edition = "2024"
 rust-version = "1.85"
-description = "A fast, keyboard-friendly TUI directory navigator with frecency and optional project bookmarks"
+description = "Fast, keyboard-friendly TUI directory navigator (smart cd) for the shell, with frecency and optional project bookmarks"
 license = "MIT"
 authors = ["cnav contributors"]
+repository = "https://github.com/wusende/cnav"
+homepage = "https://github.com/wusende/cnav"
 readme = "README.md"
-keywords = ["cli", "cd", "tui", "navigation", "frecency"]
+keywords = ["cli", "cd", "tui", "directory", "frecency"]
 categories = ["command-line-utilities"]
 
 [dependencies]
