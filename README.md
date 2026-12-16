@@ -31,9 +31,8 @@ From source: `./install.sh` (or `cargo install --path .`).
 Uninstall (removes the binary and shell integration; user data is kept unless `--purge`):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/wusende/cnav/main/install.sh \
-  | bash -s -- --uninstall
-# also remove state/config: add --purge
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/wusende/cnav/main/install.sh \
+  | bash -s -- --uninstall --purge
 ```
 
 If GitHub is unreachable, use a GitHub mirror. `curl` honors standard `HTTPS_PROXY`
