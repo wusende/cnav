@@ -14,6 +14,8 @@
 #   --repo OWNER/NAME  GitHub repository (default: $CNAV_REPO or wusende/cnav)
 #   --from-release     Force download from GitHub Releases (even in a source tree)
 #   --no-build         Local mode: use existing target/release/cnav without rebuilding
+#   --shell SHELL      Shell to initialize: bash|zsh|fish|none (default: auto-detect)
+#   --no-shell-init    Do not modify shell config
 #   -h, --help         Show this help
 #
 # Environment:
@@ -26,6 +28,7 @@ VERSION="${CNAV_VERSION:-latest}"
 BASE_URL="${CNAV_BASE_URL:-https://github.com}"
 MODE=auto
 DO_BUILD=1
+SHELL_OPT=auto
 
 usage() {
   cat <<'EOF'
@@ -42,6 +45,8 @@ Options:
   --repo OWNER/NAME  GitHub repository (default: $CNAV_REPO or wusende/cnav)
   --from-release     Force download from GitHub Releases (even in a source tree)
   --no-build         Local mode: use existing target/release/cnav without rebuilding
+  --shell SHELL      Shell to initialize: bash|zsh|fish|none (default: auto-detect)
+  --no-shell-init    Do not modify shell config
   -h, --help         Show this help
 
 Environment:
@@ -54,6 +59,15 @@ while [ $# -gt 0 ]; do
     --prefix) PREFIX="${2:?--prefix requires a directory}"; shift 2 ;;
     --version) VERSION="${2:?--version requires a tag}"; shift 2 ;;
     --repo) REPO="${2:?--repo requires OWNER/NAME}"; shift 2 ;;
+    --shell)
+      SHELL_OPT="${2:?--shell requires bash|zsh|fish|none}"
+      case "$SHELL_OPT" in
+        bash|zsh|fish|none) ;;
+        *) echo "error: unsupported shell: $SHELL_OPT (use bash|zsh|fish|none)" >&2; exit 2 ;;
+      esac
+      shift 2
+      ;;
+    --no-shell-init) SHELL_OPT=none; shift ;;
     --from-release) MODE=release; shift ;;
     --no-build) DO_BUILD=0; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -74,6 +88,72 @@ if [ "$MODE" = auto ]; then
   fi
 fi
 
+print_init_examples() {
+  echo '  bash: eval "$(cnav init bash)"'
+  echo '  zsh:  eval "$(cnav init zsh)"'
+  echo '  fish: cnav init fish | source'
+}
+
+setup_shell() {
+  local shell_name="$SHELL_OPT"
+  local rc_file init_line
+
+  if [ "$shell_name" = auto ]; then
+    shell_name="$(basename "${SHELL:-}")"
+    case "$shell_name" in
+      bash|zsh|fish) ;;
+      *)
+        shell_name="$(basename "$(ps -p "$PPID" -o comm= 2>/dev/null || true)" 2>/dev/null || true)"
+        ;;
+    esac
+  fi
+
+  case "$shell_name" in
+    bash)
+      rc_file="$HOME/.bashrc"
+      init_line='eval "$(cnav init bash)"'
+      ;;
+    zsh)
+      rc_file="${ZDOTDIR:-$HOME}/.zshrc"
+      init_line='eval "$(cnav init zsh)"'
+      ;;
+    fish)
+      rc_file="${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish"
+      init_line='cnav init fish | source'
+      ;;
+    none)
+      echo "Skipped shell initialization."
+      echo "To initialize a shell manually, add the matching line:"
+      print_init_examples
+      return 0
+      ;;
+    *)
+      echo "Note: could not detect a supported shell (bash, zsh, fish); skipped shell initialization."
+      echo "To initialize a shell manually, add the matching line:"
+      print_init_examples
+      return 0
+      ;;
+  esac
+
+  if [ -f "$rc_file" ] && grep -qF "$init_line" "$rc_file"; then
+    echo "✓ $shell_name shell integration already configured: $rc_file"
+  else
+    mkdir -p "$(dirname "$rc_file")"
+    if [ -s "$rc_file" ]; then
+      printf '\n' >> "$rc_file"
+    fi
+    {
+      echo '# >>> cnav shell integration >>>'
+      echo "$init_line"
+      echo '# <<< cnav shell integration <<<'
+    } >> "$rc_file"
+    echo "✓ $shell_name shell integration added: $rc_file"
+  fi
+  echo "Current shell ($shell_name) is initialized. Restart your shell or run: source \"$rc_file\""
+  echo "To initialize another shell, add the matching line manually:"
+  print_init_examples
+}
+
 install_binary() {
   local src="$1"
   local tmp_dest="$PREFIX/.cnav.install.$$"
@@ -85,9 +165,7 @@ install_binary() {
     *":$PREFIX:"*) ;;
     *) echo "Note: $PREFIX is not in your PATH." ;;
   esac
-  echo "Next: add one of these lines to your shell config (eval for zsh/bash; source for fish):"
-  echo '  eval "$(cnav init zsh)"   # or bash / fish'
-  echo "  # fish: cnav init fish | source"
+  setup_shell
 }
 
 if [ "$MODE" = local ]; then

@@ -14,13 +14,15 @@ curl -fsSL https://raw.githubusercontent.com/wusende/cnav/main/install.sh | bash
 ```
 
 Installs to `~/.local/bin/cnav` (prebuilt Linux/macOS `x86_64`/`aarch64`, checksum
-verified). Use `--prefix DIR` or `--version v0.2.0` to customize.
+verified) and auto-initializes your shell (`$SHELL`) by adding integration to its rc file.
+Use `--prefix DIR`, `--version v0.2.0`, `--shell bash|zsh|fish`, or `--no-shell-init`
+to customize.
 
-Then add shell integration:
+To initialize another shell manually:
 
 ```bash
-eval "$(cnav init zsh)"     # ~/.zshrc
 eval "$(cnav init bash)"    # ~/.bashrc
+eval "$(cnav init zsh)"     # ~/.zshrc
 cnav init fish | source     # ~/.config/fish/config.fish
 ```
 
