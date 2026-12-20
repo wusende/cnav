@@ -259,7 +259,8 @@ fn main() -> ExitCode {
         let p = Path::new(&raw_args[0]);
         if p.is_dir() {
             let mut hist = History::load();
-            return finish(&mut hist, &walk::current_cwd().join(p), false);
+            let start = walk::current_cwd();
+            return finish(&mut hist, &start.join(p), false, &start);
         }
     }
     let args: Vec<String> = raw_args
@@ -302,14 +303,17 @@ fn main() -> ExitCode {
     let stderr_is_tty = std::io::stderr().is_terminal();
     let mut hist = History::load();
     let base_mode = opts.base.unwrap_or_else(SearchBase::from_env);
+    // 会话起点（cwd 被删时回落到 home）：搜索基点从它推导；结果仍是它就不算一次到访
+    let start_cwd = walk::current_cwd();
+    // 搜索基点：无查询 = 浏览当前层；有查询按策略（默认 cwd，可选 home）
+    let base = if query.is_empty() || base_mode == SearchBase::Cwd {
+        start_cwd.clone()
+    } else {
+        walk::home_dir()
+    };
 
     // 显式 --json 必须先于任何秒跳 fast path，保证输出始终是 JSON
     if opts.json {
-        let base = if query.is_empty() {
-            walk::current_cwd()
-        } else {
-            walk::search_base(base_mode)
-        };
         if cwd_missing {
             eprintln!(
                 "cnav: original directory no longer exists; starting from {}",
@@ -322,7 +326,7 @@ fn main() -> ExitCode {
     if cwd_missing && !stderr_is_tty {
         eprintln!(
             "cnav: original directory no longer exists; starting from {}",
-            walk::home_dir().display()
+            start_cwd.display()
         );
     }
     // 无界面且无查询时无需扫描整棵树，立即给出用法提示
@@ -335,36 +339,29 @@ fn main() -> ExitCode {
 
     // fast path 1：已是存在的路径，直接跳（不开界面）
     if !query.is_empty() && Path::new(&query).is_dir() {
-        return finish(&mut hist, &walk::current_cwd().join(&query), opts.print0);
+        return finish(&mut hist, &start_cwd.join(&query), opts.print0, &start_cwd);
     }
 
-    let browse_base = walk::current_cwd();
-    let base = if query.is_empty() {
-        browse_base
-    } else {
-        walk::search_base(base_mode)
-    };
-
-    // 秒开路径：只同步扫本层/第一层（后台线程补全树）
-    let pool = walk::walk_depth(&base, true, 1, Option::<fn() -> bool>::None);
+    // 秒开快照：只同步读一层（单次 read_dir，全树由后台线程补）
+    let pool = walk::shallow(&base, true);
 
     // fast path 2：第一层精确匹配唯一 → 秒跳，不开界面
     if !query.is_empty() {
         let exacts = score::shallowest_exact(&pool, &query);
         if exacts.len() == 1 {
-            return finish(&mut hist, &base.join(exacts[0]), opts.print0);
+            return finish(&mut hist, &base.join(exacts[0]), opts.print0, &start_cwd);
         }
     }
 
     // stderr 不是 tty（管道/脚本）：无界面模式，同步扫全树后打印最佳候选
     if !stderr_is_tty {
         let full = walk::walk(&base, true);
-        return headless(&full, &query, &mut hist, opts.print0);
+        return headless(&full, &query, &mut hist, opts.print0, &start_cwd);
     }
 
     let hist_for_tui = hist.clone();
     match tui::run(base, pool, query, hist_for_tui, false) {
-        Ok(Outcome::Path(p)) => finish(&mut hist, &p, opts.print0),
+        Ok(Outcome::Path(p)) => finish(&mut hist, &p, opts.print0, &start_cwd),
         Ok(Outcome::Cancel) => ExitCode::FAILURE, // 包装函数据此不动 cwd
         Err(e) => {
             eprintln!("cnav: {e:#}");
@@ -376,11 +373,15 @@ fn main() -> ExitCode {
 /// 记录 frecency、落盘、把路径按原始字节打到 stdout（包装函数负责真正 cd）。
 /// 只做逻辑规范化（`.` / `..` / 尾斜杠），不解析 symlink，保留用户看到的路径形态；
 /// Unix 下直接写 OsStr 字节以支持非 UTF-8 路径。
-fn finish(hist: &mut History, p: &Path, print0: bool) -> ExitCode {
+/// `start` 是本次会话的起点：结果仍是它（`c .`、TUI 里按 Esc / 空列表回车原地停留）
+/// 就不是一次到访，不记 frecency——否则越是取消搜索，当前目录越「常用」。
+fn finish(hist: &mut History, p: &Path, print0: bool, start: &Path) -> ExitCode {
     let p = normalize_path(p);
-    hist.record_path(&p);
-    if let Err(e) = hist.save() {
-        eprintln!("cnav: failed to write history: {e}");
+    if p != normalize_path(start) {
+        hist.record_path(&p);
+        if let Err(e) = hist.save() {
+            eprintln!("cnav: failed to write history: {e}");
+        }
     }
     match write_path_line(&p, print0) {
         Ok(()) => ExitCode::SUCCESS,
@@ -456,7 +457,7 @@ fn run_json(base: &Path, query: &str, hist: &History, limit: usize) -> ExitCode 
     }
 }
 
-fn headless(pool: &Pool, query: &str, hist: &mut History, print0: bool) -> ExitCode {
+fn headless(pool: &Pool, query: &str, hist: &mut History, print0: bool, start: &Path) -> ExitCode {
     if query.is_empty() {
         eprintln!(
             "cnav: interactive mode requires stderr to be a TTY; scripts can use `cnav --json <query>` or `cnav --complete <prefix>`"
@@ -465,7 +466,7 @@ fn headless(pool: &Pool, query: &str, hist: &mut History, print0: bool) -> ExitC
     }
     let hits = score::score_all_with_total(pool, query, hist, Some(1)).0;
     if let Some(first) = hits.first() {
-        return finish(hist, &pool.base.join(&first.rel), print0);
+        return finish(hist, &pool.base.join(&first.rel), print0, start);
     }
     // 树内没有 → 可选项目索引兜底：最高分唯一且项目名以关键词开头才直接跳
     if let Ok(projects) = projects::find_projects(query) {
@@ -475,7 +476,7 @@ fn headless(pool: &Pool, query: &str, hist: &mut History, print0: bool) -> ExitC
                 let alone = projects.iter().filter(|x| x.score == p.score).count() == 1;
                 if alone && p.name.to_lowercase().starts_with(&query.to_lowercase()) {
                     if let Some(path) = &p.path {
-                        return finish(hist, path, print0);
+                        return finish(hist, path, print0, start);
                     }
                 }
             }
@@ -797,6 +798,29 @@ Set CNAV_PROJECTS=off to disable the index; add/remove will then fail."#
     );
 }
 
+/// TAB 补全三类候选各自的输出上限。分来源限额：本层子目录再多，也不会把项目和
+/// 常去目录挤出列表（旧版全局 50 行，项目按字母序排在后面先被截掉）。
+const COMPLETE_MAX_LOCAL: usize = 50;
+const COMPLETE_MAX_PROJECTS: usize = 20;
+const COMPLETE_MAX_HISTORY: usize = 12;
+
+/// 补全里的项目顺序：目录常去的在前（frecency），再按匹配分数，最后按名字——
+/// 空前缀时 `c<TAB>` 先看到常用项目，没有历史时与搜索的相关度顺序一致。
+fn rank_projects_for_completion(
+    mut projects: Vec<projects::Project>,
+    hist: &History,
+) -> Vec<projects::Project> {
+    let now = history::now_secs_pub();
+    let frec = |p: &projects::Project| p.path.as_ref().map_or(0, |d| hist.frec_key_path_at(d, now));
+    projects.sort_by(|a, b| {
+        frec(b)
+            .cmp(&frec(a))
+            .then(b.score.total_cmp(&a.score))
+            .then(a.name.cmp(&b.name))
+    });
+    projects
+}
+
 /// TAB 补全候选：当前层子目录（本地最高频）→ 项目索引 → 常去历史目录，
 /// 前缀过滤 + 去重，每行一个（zsh/bash/fish 的 `cnav init` 脚本消费）。
 /// 支持 `apps/fo`、`./fo`、`../fo`、`~/fo`、绝对路径等分层补全。
@@ -820,18 +844,26 @@ fn run_complete(prefix: &str) -> ExitCode {
         }
         // 稳定排序：同层目录按名字排序
         out.sort_by(|a, b| a.to_string_lossy().cmp(&b.to_string_lossy()));
+        out.truncate(COMPLETE_MAX_LOCAL);
     }
     // 项目/历史只参与顶层补全，避免 `apps/fo<TAB>` 混入项目名
     if display_prefix.is_empty() {
-        if let Ok(ps) = projects::find_projects(prefix) {
-            out.extend(ps.into_iter().map(|p| OsString::from(p.name)));
-        }
+        let ps = projects::find_projects(prefix).unwrap_or_default();
         // 常去历史目录：短前缀不算（候选爆炸），basename 前缀命中才补
-        if prefix.chars().count() >= 3 {
+        let want_history = prefix.chars().count() >= 3;
+        if !ps.is_empty() || want_history {
             let hist = History::load();
-            let plc = prefix.to_lowercase();
-            for bn in hist.basenames_starting_with(&plc, 12) {
-                out.push(OsString::from(bn));
+            out.extend(
+                rank_projects_for_completion(ps, &hist)
+                    .into_iter()
+                    .take(COMPLETE_MAX_PROJECTS)
+                    .map(|p| OsString::from(p.name)),
+            );
+            if want_history {
+                let plc = prefix.to_lowercase();
+                for bn in hist.basenames_starting_with(&plc, COMPLETE_MAX_HISTORY) {
+                    out.push(OsString::from(bn));
+                }
             }
         }
     }
@@ -844,12 +876,14 @@ fn run_complete(prefix: &str) -> ExitCode {
         }
         seen.insert(s.into_owned())
     });
-    for name in out.iter().take(50) {
-        let mut stdout = std::io::stdout().lock();
+    // 一次 write 写完：补全每次 TAB 都会触发，几十个候选不必各发一次系统调用
+    let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
+    for name in out.iter() {
         if write_os_bytes(&mut stdout, name).is_err() || stdout.write_all(b"\n").is_err() {
             break;
         }
     }
+    let _ = stdout.flush();
     ExitCode::SUCCESS
 }
 
@@ -902,6 +936,7 @@ fn print_help() {
 Usage:
   cnav [--base cwd|home] [--] [<query>...]
                   Filter directories up to 4 levels deep; jump if the match is unique.
+                  A same-name project bookmark pointing elsewhere is listed first instead.
                   Optional project index fallback when the tree has no match.
   cnav <path>     Jump directly to an existing path
   cnav --complete <prefix>

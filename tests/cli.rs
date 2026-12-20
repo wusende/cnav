@@ -798,9 +798,13 @@ fn direct_paths_are_normalized_and_history_deduped() {
     let hist = fs::read_to_string(home.join("state/cnav/history.json")).unwrap();
     let v: serde_json::Value = serde_json::from_str(&hist).unwrap();
     let entries = v["entries"].as_object().unwrap();
-    assert_eq!(entries.len(), 3, "history keys: {entries:?}");
+    // `.` 的结果仍是起点：原地停留不是一次到访，不进历史
+    assert_eq!(entries.len(), 2, "history keys: {entries:?}");
+    assert!(
+        !entries.contains_key(&expected_work),
+        "staying put was recorded: {entries:?}"
+    );
     assert_eq!(entries[&expected_foo]["count"], 3);
-    assert_eq!(entries[&expected_work]["count"], 1);
     assert_eq!(entries[&expected_home]["count"], 1);
 }
 
@@ -1335,6 +1339,239 @@ fn tui_pty_starts_and_exits() {
         text.contains(&work.to_string_lossy().to_string()),
         "pty output missing cwd: {text:?}"
     );
+    // 原地停留（Esc）不是一次到访：不写历史
+    assert!(
+        !home.join("state/cnav/history.json").exists(),
+        "staying put must not be recorded as a visit"
+    );
+}
+
+/// 在 pty 里跑一次 cnav。`ready` 是等它画上屏的片段（再等画面静下来才送 `keys`）；
+/// 传 `None` 表示不按键，等进程自己退出。返回 (退出状态, pty 上的全部输出)。
+#[cfg(target_os = "linux")]
+fn pty_session(
+    args: &[&str],
+    cwd: &Path,
+    envs: &[(&str, String)],
+    ready: Option<&str>,
+    keys: &[u8],
+) -> (std::process::ExitStatus, String) {
+    use std::io::{Read, Write as _};
+    use std::os::unix::io::FromRawFd;
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    // 自己开一个 80x24 的 pty：`script` 在 stdin/stdout 是管道时开出来的 pty 尺寸是 0x0，
+    // 界面什么都画不出来。
+    let mut master = 0;
+    let mut slave = 0;
+    let size = libc::winsize {
+        ws_row: 24,
+        ws_col: 80,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: all out-pointers refer to valid locals; size points to a valid winsize.
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &size,
+        )
+    };
+    assert_eq!(rc, 0, "openpty failed");
+    let dup_stdio = || {
+        // SAFETY: dup returns a fresh fd that Stdio takes ownership of (and closes).
+        unsafe { Stdio::from_raw_fd(libc::dup(slave)) }
+    };
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cnav"))
+        .args(args)
+        .env_clear()
+        .envs(envs.iter().cloned())
+        .current_dir(cwd)
+        .stdin(dup_stdio())
+        .stdout(dup_stdio())
+        .stderr(dup_stdio())
+        .spawn()
+        .unwrap();
+    // SAFETY: slave came from openpty and is no longer needed in the parent.
+    unsafe { libc::close(slave) };
+    // SAFETY: dup returns a fresh fd; both File handles own their fd and close it.
+    let (mut input, pipe) = unsafe {
+        (
+            std::fs::File::from_raw_fd(libc::dup(master)),
+            std::fs::File::from_raw_fd(master),
+        )
+    };
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let reader = std::thread::spawn(move || {
+        let mut pipe = pipe;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            // 子进程退出、对端关闭后 read 返回 EIO（Linux），按 EOF 处理
+            match pipe.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    let _ = tx.send(buf.clone());
+                }
+            }
+        }
+        buf
+    });
+    let deadline = Instant::now() + Duration::from_secs(8);
+    if let Some(ready) = ready {
+        // 等 `ready` 画上屏、再等最后一帧画完（输出 200ms 不再变）才按键
+        let mut seen = String::new();
+        let mut last_change = Instant::now();
+        loop {
+            for snap in rx.try_iter() {
+                if snap.len() != seen.len() {
+                    last_change = Instant::now();
+                }
+                seen = String::from_utf8_lossy(&snap).into_owned();
+            }
+            if seen.contains(ready) && last_change.elapsed() >= Duration::from_millis(200) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "TUI never showed {ready:?}; output: {seen:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = input.write_all(keys);
+    }
+    let status = loop {
+        match child.try_wait().unwrap() {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                break child.wait().unwrap();
+            }
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    let out = reader.join().unwrap();
+    (status, String::from_utf8_lossy(&out).into_owned())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tui_pty_same_name_bookmark_is_not_silently_overridden() {
+    if Command::new("script").arg("--version").output().is_err() {
+        return; // util-linux script unavailable: skip
+    }
+    let tmp = TempDir::new("pty-bookmark");
+    let home = tmp.path();
+    let work = home.join("work");
+    let nested = work.join("a/b/scripts");
+    let bookmark = home.join("proj/scripts");
+    for d in [&nested, &bookmark] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let index = home.join("projects.yaml");
+    fs::write(
+        &index,
+        format!(
+            "scripts:\n  path: \"{}\"\n  what: \"my scripts project\"\n",
+            bookmark.display()
+        ),
+    )
+    .unwrap();
+    let home_env = home.to_string_lossy().into_owned();
+    let state_env = home.join("state").to_string_lossy().into_owned();
+
+    // 树里有唯一的同名目录，项目索引里又有同名书签：不能悄悄跳去树里那个，
+    // 要开界面列出两者，书签在前、直接回车就是它
+    let envs = [
+        ("HOME", home_env.clone()),
+        ("XDG_STATE_HOME", state_env.clone()),
+        ("CNAV_PROJECTS", index.to_string_lossy().into_owned()),
+    ];
+    let (status, text) = pty_session(
+        &["scripts"],
+        &work,
+        &envs,
+        Some("my scripts project"),
+        b"\r",
+    );
+    assert!(status.success(), "status={status:?} output={text:?}");
+    assert!(
+        text.contains("\u{1b}[?1049h"),
+        "TUI should open for the user to choose: {text:?}"
+    );
+    assert!(
+        text.contains(&bookmark.to_string_lossy().to_string()),
+        "Enter must go to the bookmark: {text:?}"
+    );
+
+    // 没有书签时，唯一的同名目录照旧秒跳，不开界面
+    let envs = [
+        ("HOME", home_env),
+        ("XDG_STATE_HOME", state_env),
+        ("CNAV_PROJECTS", "off".to_string()),
+    ];
+    let (status, text) = pty_session(&["scripts"], &work, &envs, None, b"");
+    assert!(status.success(), "status={status:?} output={text:?}");
+    assert!(
+        !text.contains("[?1049h"),
+        "unique directory match should jump without the TUI: {text:?}"
+    );
+    assert!(
+        text.contains(&nested.to_string_lossy().to_string()),
+        "should jump to the nested directory: {text:?}"
+    );
+}
+
+#[test]
+fn completion_caps_per_source_and_ranks_projects_by_frecency() {
+    let tmp = TempDir::new("complete-caps");
+    let home = tmp.path();
+    let work = home.join("work");
+    fs::create_dir_all(&work).unwrap();
+    for i in 0..60 {
+        fs::create_dir_all(work.join(format!("d{i:02}"))).unwrap();
+    }
+    let mut yaml = String::new();
+    for i in 1..=30 {
+        let dir = home.join(format!("proj/p{i:02}"));
+        fs::create_dir_all(&dir).unwrap();
+        yaml.push_str(&format!("p{i:02}:\n  path: \"{}\"\n", dir.display()));
+    }
+    let index = home.join("projects.yaml");
+    fs::write(&index, yaml).unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let hist = serde_json::json!({
+        home.join("proj/p30").to_string_lossy().to_string(): {"count": 9, "last": now},
+        home.join("proj/p05").to_string_lossy().to_string(): {"count": 5, "last": now},
+    });
+    fs::create_dir_all(home.join("state/cnav")).unwrap();
+    fs::write(home.join("state/cnav/history.json"), hist.to_string()).unwrap();
+
+    let out = run({
+        let mut c = isolated(home, &work);
+        c.env("CNAV_PROJECTS", &index);
+        c.args(["--complete", ""]);
+        c
+    });
+    assert!(out.status.success());
+    let lines: Vec<String> = stdout_str(&out).lines().map(str::to_string).collect();
+    // 本层 60 个子目录占前 50 行；项目仍有自己的 20 个名额，不再被挤出列表
+    assert_eq!(lines.len(), 50 + 20, "lines: {lines:?}");
+    assert!(lines[..50].iter().all(|l| l.starts_with('d')), "{lines:?}");
+    // 常去的项目在前（p30 > p05），其余按名字
+    assert_eq!(&lines[50..53], ["p30", "p05", "p01"]);
+    let mut unique = lines.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), lines.len());
 }
 
 #[test]

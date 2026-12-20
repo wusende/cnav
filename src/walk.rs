@@ -3,6 +3,8 @@
 // 深度与额外剪枝名可通过 CNAV_DEPTH / CNAV_SKIP_NAMES 调整。
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -101,14 +103,6 @@ impl SearchBase {
     }
 }
 
-/// 搜索基点：按策略选择（默认 cwd）。
-pub fn search_base(mode: SearchBase) -> PathBuf {
-    match mode {
-        SearchBase::Cwd => current_cwd(),
-        SearchBase::Home => home_dir(),
-    }
-}
-
 fn parse_max_depth(s: &str) -> Option<usize> {
     s.trim()
         .parse::<usize>()
@@ -194,6 +188,53 @@ pub fn walk(base: &Path, include_hidden: bool) -> Pool {
     )
 }
 
+/// 目录条目是否进候选池：目录或指向目录的符号链接、不在剪枝名单、隐藏目录按
+/// include_hidden 放行。jwalk 的 process_read_dir 和单层 read_dir 共用这一条规则。
+fn keep_entry(
+    name: &OsStr,
+    path: &Path,
+    file_type: fs::FileType,
+    include_hidden: bool,
+    skip: &HashSet<String>,
+) -> bool {
+    // 符号链接指向目录也作为候选项（不跟随/不下钻，天然防环），
+    // 与 TAB 补全、直接路径跳转保持一致。
+    let is_dir_link = !file_type.is_dir()
+        && file_type.is_symlink()
+        && std::fs::metadata(path).is_ok_and(|m| m.is_dir());
+    if !file_type.is_dir() && !is_dir_link {
+        return false;
+    }
+    let name = name.to_string_lossy();
+    if skip.contains(name.as_ref()) {
+        return false;
+    }
+    include_hidden || !name.starts_with('.')
+}
+
+/// 只列 base 的直接子目录（TUI 秒开快照 / fast path 用）。单次 read_dir 就够，
+/// 不必经过 jwalk 的并行调度；与全树扫描共用同一条条目过滤规则（keep_entry）。
+pub fn shallow(base: &Path, include_hidden: bool) -> Pool {
+    let skip = skip_names();
+    let mut dirs = Vec::new();
+    if let Ok(rd) = fs::read_dir(base) {
+        for e in rd.flatten() {
+            let Ok(file_type) = e.file_type() else {
+                continue;
+            };
+            if keep_entry(&e.file_name(), &e.path(), file_type, include_hidden, &skip) {
+                dirs.push(PathBuf::from(e.file_name()));
+            }
+        }
+    }
+    dirs.sort();
+    Pool {
+        base: base.to_path_buf(),
+        include_hidden,
+        dirs,
+    }
+}
+
 /// 可取消版本：generation 不匹配时清空 children 让 jwalk 快速收敛退出，
 /// 防止连续换目录时旧扫描线程叠加把 IO 打满。
 pub fn walk_cancellable(
@@ -225,6 +266,9 @@ pub fn walk_depth(
     } else {
         max_depth.min(configured_max_depth())
     };
+    if limit_depth == 1 {
+        return shallow(base, include_hidden);
+    }
     let skip = skip_names();
 
     let mut dirs = Vec::new();
@@ -240,28 +284,13 @@ pub fn walk_depth(
             }
             // 剪掉的条目既不会被 yield 也不会被下钻
             children.retain(|entry| match entry {
-                Ok(e) => {
-                    let is_dir = e.file_type().is_dir();
-                    // 符号链接指向目录也作为候选项（不跟随/不下钻，天然防环），
-                    // 与 TAB 补全、直接路径跳转保持一致。
-                    let is_dir_link = !is_dir
-                        && e.file_type().is_symlink()
-                        && std::fs::metadata(e.path())
-                            .map(|m| m.is_dir())
-                            .unwrap_or(false);
-                    if !is_dir && !is_dir_link {
-                        return false;
-                    }
-                    let name_os = e.file_name();
-                    let name = name_os.to_string_lossy();
-                    if skip.contains(name.as_ref()) {
-                        return false;
-                    }
-                    if !include_hidden && name.starts_with('.') {
-                        return false;
-                    }
-                    true
-                }
+                Ok(e) => keep_entry(
+                    e.file_name(),
+                    &e.path(),
+                    e.file_type(),
+                    include_hidden,
+                    &skip,
+                ),
                 Err(_) => false,
             })
         });
@@ -341,6 +370,36 @@ mod tests {
     }
 
     #[test]
+    fn shallow_matches_depth_one_of_full_walk() {
+        let root = temp_tree("shallow");
+        for include_hidden in [false, true] {
+            let one = shallow(&root, include_hidden);
+            let full = walk(&root, include_hidden);
+            let depth1: Vec<PathBuf> = full
+                .dirs
+                .iter()
+                .filter(|d| crate::score::depth(d) == 1)
+                .cloned()
+                .collect();
+            assert_eq!(one.dirs, depth1, "include_hidden={include_hidden}");
+            assert_eq!(one.base, full.base);
+            assert_eq!(one.include_hidden, include_hidden);
+            // 显式 depth=1 的扫描与单次 read_dir 结果一致
+            assert_eq!(
+                walk_depth(&root, include_hidden, 1, Option::<fn() -> bool>::None).dirs,
+                one.dirs
+            );
+        }
+        // 根目录不存在：空池，不 panic
+        assert!(
+            shallow(Path::new("/cnav-does-not-exist"), true)
+                .dirs
+                .is_empty()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn walk_includes_hidden_when_asked() {
         let root = temp_tree("hidden");
         let pool = walk(&root, true);
@@ -407,6 +466,11 @@ mod tests {
         assert!(!has("link-real/child"), "symlink must not be descended");
         assert!(has("link-loop"), "loop symlink is a leaf, no hang");
         assert!(!has("broken-link"), "broken symlink is not a dir");
+        // 单层 read_dir 对符号链接的判定与 jwalk 一致
+        let one = shallow(&root, true);
+        let one_has = |p: &str| one.dirs.contains(&PathBuf::from(p));
+        assert!(one_has("link-real") && one_has("link-loop") && one_has("real"));
+        assert!(!one_has("broken-link") && !one_has("real/child"));
         // root itself being a symlink should still list its children
         let root_link = unique_temp("symlink-root-parent").join("rootlink");
         symlink(&root, &root_link).unwrap();

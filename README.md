@@ -60,7 +60,10 @@ c watch         Search and filter directories up to 4 levels deep
 c repo/apps     Jump directly to an existing path
 ```
 
-A unique exact search match jumps immediately without opening the UI.
+A unique exact search match jumps immediately without opening the UI. The one exception: if a
+project bookmark has the same name but points somewhere else, both are listed (bookmark first)
+so you can pick. Staying where you are (`c .`, or `Esc` without moving) does not count as a visit
+for frecency.
 
 Keys: `Enter` open highlighted, `number+Enter` open nth item, `Backspace` delete
 character or go up when empty, `Esc` stay, `Ctrl-C` cancel, `?` help.

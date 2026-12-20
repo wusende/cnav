@@ -67,6 +67,18 @@ fn same_row(a: &Row, b: &Row) -> bool {
     }
 }
 
+/// 两条绝对路径是否同一目录：字面相同即可；否则比物理路径
+/// （搜索基点可能是 symlink 视角，书签里存的却是真实路径）。
+fn same_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
+}
+
 pub fn run(
     base: PathBuf,
     pool: Pool,
@@ -97,12 +109,20 @@ pub fn run(
         pal: Palette::detect(), // 主题只探测一次（deepseek 评审）
         walk_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         total_hits: 0,
+        tree_empty: false,
+        pending_auto: None,
         empty_note: None,
         background_changed: false,
         state: ListState::default(),
     };
     if !pool_is_full {
-        app.spawn_full_walk();
+        // main 已经同步读过当前层：后台只补全树，不重复读根目录
+        app.spawn_full_walk(true);
+    }
+    // 带查询启动：项目索引提前在后台查，全树就绪时才能立刻裁决「同名书签 vs 树内目录」
+    if !app.query.is_empty() && projects::available() {
+        let q = app.scored_query().to_string();
+        app.spawn_res(&q);
     }
     app.refresh();
     if let Some(outcome) = app.wait_briefly_for_auto_jump() {
@@ -306,6 +326,10 @@ struct App {
     walk_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// 打分总命中数（rows 截断到 MAX_ROWS 后标题仍显示全量）
     total_hits: usize,
+    /// 最近一次刷新时树内候选为空（「项目索引里只有一个项目就直跳」只在树内确实没有时成立）
+    tree_empty: bool,
+    /// 全树就绪后挂起的秒跳候选：等项目索引裁决同名书签（见 decide_auto_jump）再决定跳还是列出来
+    pending_auto: Option<PathBuf>,
     /// 空态持久说明（双零/项目索引失败），画在列表区，直到查询变化才消失
     empty_note: Option<String>,
     /// absorb 是否带来了新数据（驱动 dirty 重绘）
@@ -325,7 +349,9 @@ const PRE_TUI_SCAN_GRACE: Duration = Duration::from_millis(200);
 impl App {
     // ---------- 后台任务 ----------
 
-    fn spawn_full_walk(&mut self) {
+    /// `shallow_ready`：调用方手里的 pool 已是当前层的完整列表（main 同步读过、下钻时从
+    /// 全树切出），后台只补全树；否则先发一份 depth-1 快照让界面有列表可画。
+    fn spawn_full_walk(&mut self, shallow_ready: bool) {
         // generation 取消：新扫描启动作废旧线程，连续换目录不再叠加 IO（deepseek 评审）
         self.pool_complete = false;
         self.walk_gen
@@ -336,10 +362,12 @@ impl App {
         let walk_gen = std::sync::Arc::clone(&self.walk_gen);
         self.walk_rx = Some(rx);
         std::thread::spawn(move || {
-            // 先发 depth-1 快照，界面无需在按键路径同步 readdir；随后补全树。
-            let quick = walk::walk_depth(&base, true, 1, Option::<fn() -> bool>::None);
-            if walk_gen.load(std::sync::atomic::Ordering::Relaxed) == my_gen {
-                let _ = tx.send((my_gen, WalkMsg::Partial(quick)));
+            if !shallow_ready {
+                // 先发 depth-1 快照，界面无需在按键路径同步 readdir；随后补全树。
+                let quick = walk::shallow(&base, true);
+                if walk_gen.load(std::sync::atomic::Ordering::Relaxed) == my_gen {
+                    let _ = tx.send((my_gen, WalkMsg::Partial(quick)));
+                }
             }
             // 全树一律含隐藏目录（剪枝名单挡大头），放不放行由打分按查询词决定
             let full = walk::walk_cancellable(
@@ -389,136 +417,281 @@ impl App {
             if let Some(outcome) = self.absorb_background() {
                 return Some(outcome);
             }
-            if self.pool_complete {
+            // 全树就绪、且没有挂着等项目索引裁决的秒跳 → 可以开界面了
+            if self.pool_complete && self.pending_auto.is_none() {
                 return None;
             }
             let now = Instant::now();
             if now >= deadline {
                 return None;
             }
-            std::thread::sleep((deadline - now).min(Duration::from_millis(5)));
+            // 阻塞在通道上等结果到达，而不是睡一小段再轮询：秒跳不必多等一个节拍
+            if let Some(outcome) =
+                self.wait_background((deadline - now).min(Duration::from_millis(50)))
+            {
+                return Some(outcome);
+            }
         }
+    }
+
+    /// 阻塞等任一后台结果，最多 `max`；到了就直接吸收（返回值含义同 absorb_background）。
+    /// 全树在途先等全树；全树已就绪、秒跳还挂着时等的就是项目索引结果。
+    fn wait_background(&mut self, max: Duration) -> Option<Outcome> {
+        if let Some(rx) = self.walk_rx.as_ref() {
+            return match rx.recv_timeout(max) {
+                Ok(msg) => self.absorb_walk(msg),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => self.walk_gone(),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+            };
+        }
+        if let Some((q, rx)) = self.res_rx.as_ref() {
+            let (q, rx) = (q.clone(), rx);
+            return match rx.recv_timeout(max) {
+                Ok(result) => {
+                    self.res_rx = None;
+                    self.absorb_res(q, result)
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    self.res_rx = None;
+                    self.res_gone(&q)
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+            };
+        }
+        // 两路都没有在途的结果（下一轮 absorb 会补发挂起的索引查询）：别空转
+        std::thread::sleep(max.min(Duration::from_millis(1)));
+        None
     }
 
     /// 吸收后台结果；全树就绪且查询未动过时按旧语义自动秒跳。
     /// 自动跳规则：精确匹配最浅层唯一 → 跳；无精确且打分候选唯一 → 跳（旧 cands==1）。
+    /// 候选要先过项目索引这一关：有同名书签指向别处就不跳，列出来让用户挑（decide_auto_jump）。
     fn absorb_background(&mut self) -> Option<Outcome> {
-        if let Some(rx) = &self.walk_rx {
-            match rx.try_recv() {
-                Ok((generation, WalkMsg::Partial(pool))) => {
-                    if generation == self.walk_gen.load(std::sync::atomic::Ordering::Relaxed) {
-                        self.pool = pool;
-                        self.drillable.clear();
-                        self.scanning = true;
-                        self.refresh_keep_sel();
-                        self.background_changed = true;
-                    }
-                }
-                Ok((generation, WalkMsg::Full(pool))) => {
-                    if generation == self.walk_gen.load(std::sync::atomic::Ordering::Relaxed) {
-                        self.walk_rx = None;
-                        self.scanning = false;
-                        self.pool_complete = true;
-                        self.drillable = pool
-                            .dirs
-                            .iter()
-                            .filter_map(|rel| {
-                                rel.parent()
-                                    .filter(|p| !p.as_os_str().is_empty())
-                                    .map(Path::to_path_buf)
-                            })
-                            .collect();
-                        self.pool = pool;
-                        if !self.query_touched && !self.query.is_empty() {
-                            // 旧语义还原（haiku 评审：规则别只看总候选数）
-                            let auto = match score::shallowest_exact(&self.pool, &self.query) {
-                                exacts if exacts.len() == 1 => Some(self.base.join(exacts[0])),
-                                exacts if exacts.is_empty() => {
-                                    // 无精确匹配 → 打分候选唯一 → 跳
-                                    let (hits, total) = score::score_all_with_total(
-                                        &self.pool,
-                                        &self.query,
-                                        &self.hist,
-                                        Some(1),
-                                    );
-                                    (total == 1 && hits.len() == 1)
-                                        .then(|| self.base.join(&hits[0].rel))
-                                }
-                                _ => None, // 精确多层 → 列表里挑（浅层在前）
-                            };
-                            if let Some(p) = auto {
-                                return Some(Outcome::Path(p));
-                            }
-                        }
-                        self.refresh_keep_sel();
-                        self.background_changed = true;
-                    }
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    // 扫描线程没了（panic）：把「静默卡死」变成「可见降级」（glm 评审）
-                    self.walk_rx = None;
-                    self.scanning = false;
-                    self.pool_complete = false;
-                    self.set_status("full-tree scan interrupted; keeping current level".into());
-                    self.refresh_keep_sel();
-                    self.background_changed = true;
+        match self.walk_rx.as_ref().map(|rx| rx.try_recv()) {
+            Some(Ok(msg)) => {
+                if let Some(outcome) = self.absorb_walk(msg) {
+                    return Some(outcome);
                 }
             }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                self.walk_gone();
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) | None => {}
         }
-        if let Some((q, rx)) = self.res_rx.take() {
-            match rx.try_recv() {
-                Ok(Ok(projects)) => {
-                    while self.res_cache.len() >= MAX_RES_CACHE {
-                        let Some(k) = self.res_cache.keys().next().cloned() else {
-                            break;
-                        };
-                        self.res_cache.remove(&k);
-                    }
-                    self.res_cache.insert(q.clone(), projects);
-                    if q == self.query {
-                        // 旧 _c_from_res 语义：项目索引里只有一个项目 → 直接跳，不问（查询没动过时）
-                        let cached = self.res_cache.get(&q).cloned().unwrap_or_default();
-                        if !self.query_touched && cached.len() == 1 {
-                            if let Some(path) = cached[0].path.clone() {
-                                return Some(Outcome::Path(path));
-                            }
-                        }
-                        self.refresh_keep_sel();
-                    }
-                    self.background_changed = true;
-                }
-                Ok(Err(e)) => {
-                    if q == self.query {
-                        let msg = format!("project index query failed: {e}");
-                        self.empty_note = Some(msg.clone());
-                        self.set_status(msg);
-                        self.background_changed = true;
-                    }
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    // 还没回来，放回去等下一轮
-                    self.res_rx = Some((q, rx));
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    if q == self.query {
-                        let msg = "project index query interrupted".to_string();
-                        self.empty_note = Some(msg.clone());
-                        self.set_status(msg);
-                        self.background_changed = true;
-                    }
+        match self
+            .res_rx
+            .as_ref()
+            .map(|(q, rx)| (q.clone(), rx.try_recv()))
+        {
+            Some((q, Ok(result))) => {
+                self.res_rx = None;
+                if let Some(outcome) = self.absorb_res(q, result) {
+                    return Some(outcome);
                 }
             }
+            Some((q, Err(std::sync::mpsc::TryRecvError::Disconnected))) => {
+                self.res_rx = None;
+                self.res_gone(&q);
+            }
+            Some((_, Err(std::sync::mpsc::TryRecvError::Empty))) | None => {}
         }
         // 上一次项目索引查询结束后，如果还有最新 pending 且没有缓存，再补发一次
         if self.res_rx.is_none() {
             if let Some(pq) = self.res_pending.take() {
-                if pq == self.query && !self.res_cache.contains_key(&pq) {
+                if pq == self.scored_query() && !self.res_cache.contains_key(&pq) {
                     self.spawn_res(&pq);
                 }
             }
         }
         None
+    }
+
+    /// 处理扫描线程的一条消息；generation 已过期（期间换了目录）的直接丢弃。
+    fn absorb_walk(&mut self, (generation, msg): (u64, WalkMsg)) -> Option<Outcome> {
+        if generation != self.walk_gen.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        match msg {
+            WalkMsg::Partial(pool) => {
+                self.pool = pool;
+                self.drillable.clear();
+                self.scanning = true;
+                self.refresh_keep_sel();
+                self.background_changed = true;
+            }
+            WalkMsg::Full(pool) => {
+                self.walk_rx = None;
+                self.scanning = false;
+                self.pool_complete = true;
+                self.drillable = pool
+                    .dirs
+                    .iter()
+                    .filter_map(|rel| {
+                        rel.parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .map(Path::to_path_buf)
+                    })
+                    .collect();
+                self.pool = pool;
+                // 查询没动过：全树里的唯一候选可以秒跳；项目索引结果未到就先挂起
+                self.pending_auto = if self.query_touched || self.query.is_empty() {
+                    None
+                } else {
+                    self.unique_tree_match()
+                };
+                if let Some(p) = self.decide_auto_jump() {
+                    return Some(Outcome::Path(p));
+                }
+                // 命令行带来的查询（没动过）：高亮回到最佳候选；用户动过：保留其高亮项
+                if self.query_touched {
+                    self.refresh_keep_sel();
+                } else {
+                    self.refresh();
+                }
+                self.background_changed = true;
+            }
+        }
+        None
+    }
+
+    /// 扫描线程没了（panic）：把「静默卡死」变成「可见降级」（glm 评审）
+    fn walk_gone(&mut self) -> Option<Outcome> {
+        self.walk_rx = None;
+        self.scanning = false;
+        self.pool_complete = false;
+        self.pending_auto = None;
+        self.set_status("full-tree scan interrupted; keeping current level".into());
+        self.refresh_keep_sel();
+        self.background_changed = true;
+        None
+    }
+
+    /// 项目索引查询结果落库。结果属于当前查询时才裁决秒跳 / 刷新列表。
+    fn absorb_res(&mut self, q: String, result: anyhow::Result<Vec<Project>>) -> Option<Outcome> {
+        let current = q == self.scored_query();
+        match result {
+            Ok(projects) => {
+                while self.res_cache.len() >= MAX_RES_CACHE {
+                    let Some(k) = self.res_cache.keys().next().cloned() else {
+                        break;
+                    };
+                    self.res_cache.remove(&k);
+                }
+                self.res_cache.insert(q.clone(), projects);
+                if !current {
+                    return None;
+                }
+                // 挂起的秒跳：索引结果到了，现在能裁决
+                if let Some(p) = self.decide_auto_jump() {
+                    return Some(Outcome::Path(p));
+                }
+                // 旧 _c_from_res 语义：树内确实没有候选，且索引里只有一个项目 →
+                // 直接跳，不问（查询没动过时）
+                let single = !self.query_touched
+                    && self.pool_complete
+                    && self.tree_empty
+                    && self.res_cache.get(&q).is_some_and(|ps| ps.len() == 1);
+                if single {
+                    if let Some(path) = self.res_cache.get(&q).and_then(|ps| ps[0].path.clone()) {
+                        return Some(Outcome::Path(path));
+                    }
+                }
+                if self.query_touched {
+                    self.refresh_keep_sel();
+                } else {
+                    self.refresh();
+                }
+                self.background_changed = true;
+            }
+            Err(e) => {
+                if !current {
+                    return None;
+                }
+                let msg = format!("project index query failed: {e}");
+                self.empty_note = Some(msg.clone());
+                self.set_status(msg);
+                self.background_changed = true;
+                // 索引读不了就无从裁决同名书签：挂起的秒跳按旧语义照常跳
+                return self.jump_pending_without_index();
+            }
+        }
+        None
+    }
+
+    /// 项目索引查询线程没了（panic）：可见降级；属于当前查询时，挂起的秒跳按旧语义照常跳。
+    fn res_gone(&mut self, q: &str) -> Option<Outcome> {
+        if q != self.scored_query() {
+            return None;
+        }
+        let msg = "project index query interrupted".to_string();
+        self.empty_note = Some(msg.clone());
+        self.set_status(msg);
+        self.background_changed = true;
+        self.jump_pending_without_index()
+    }
+
+    /// 没有项目索引可用（未配置 / 读不了）时的秒跳：无从裁决同名书签，按旧语义直接跳。
+    fn jump_pending_without_index(&mut self) -> Option<Outcome> {
+        self.pending_auto.take().map(Outcome::Path)
+    }
+
+    /// 参与打分的查询词：「名字+/」的尾部 / 只是 Enter 的下钻信号，不参与打分
+    fn scored_query(&self) -> &str {
+        self.query.strip_suffix('/').unwrap_or(&self.query)
+    }
+
+    /// 全树里的唯一秒跳候选（旧语义还原，haiku 评审：规则别只看总候选数）：
+    /// 精确匹配最浅层唯一 → 它；无精确匹配且打分候选唯一 → 它。
+    fn unique_tree_match(&self) -> Option<PathBuf> {
+        match score::shallowest_exact(&self.pool, &self.query) {
+            exacts if exacts.len() == 1 => Some(self.base.join(exacts[0])),
+            exacts if exacts.is_empty() => {
+                // 无精确匹配 → 打分候选唯一 → 跳
+                let (hits, total) =
+                    score::score_all_with_total(&self.pool, &self.query, &self.hist, Some(1));
+                (total == 1 && hits.len() == 1).then(|| self.base.join(&hits[0].rel))
+            }
+            _ => None, // 精确多层 → 列表里挑（浅层在前）
+        }
+    }
+
+    /// 项目索引里与查询同名（不分大小写）的可用书签；索引结果还没到则返回 None，并保证查询已发出。
+    fn exact_name_projects(&mut self, q: &str) -> Option<Vec<Project>> {
+        if !projects::available() {
+            return Some(Vec::new());
+        }
+        if let Some(ps) = self.res_cache.get(q) {
+            let ql = q.to_lowercase();
+            return Some(
+                ps.iter()
+                    .filter(|p| p.name.to_lowercase() == ql)
+                    .cloned()
+                    .collect(),
+            );
+        }
+        self.spawn_res(q);
+        None
+    }
+
+    /// 裁决挂起的秒跳。项目索引里若有与查询同名、却指向别处的书签，树里那个唯一候选就不该
+    /// 悄悄赢：不跳，留在列表里让用户挑（书签排最前）。索引结果未到 → 继续挂起，返回 None。
+    fn decide_auto_jump(&mut self) -> Option<PathBuf> {
+        let target = self.pending_auto.clone()?;
+        let q = self.scored_query().to_string();
+        // 索引结果未到（None）→ 继续挂起
+        let bookmarks = self.exact_name_projects(&q)?;
+        self.pending_auto = None;
+        let conflict = bookmarks
+            .iter()
+            .filter_map(|p| p.path.as_ref())
+            .any(|b| !same_dir(b, &target));
+        if conflict {
+            self.set_status(
+                "this name matches both a project bookmark and a directory; pick one".into(),
+            );
+            return None;
+        }
+        Some(target)
     }
 
     // ---------- 状态刷新 ----------
@@ -545,6 +718,7 @@ impl App {
         self.rows.clear();
         self.empty_note = None;
         self.total_hits = 0;
+        self.tree_empty = false;
 
         let digit_browse = self.browsing && is_digit_query(&self.query);
         if self.query.is_empty() || digit_browse {
@@ -586,6 +760,7 @@ impl App {
             let (hits, total) =
                 score::score_all_with_total(&self.pool, scored_query, &self.hist, Some(MAX_ROWS));
             self.total_hits = total;
+            self.tree_empty = hits.is_empty();
             if hits.is_empty() {
                 if self.scanning {
                     self.empty_note =
@@ -616,7 +791,25 @@ impl App {
                     }
                 }
             } else {
+                // 与查询同名的项目书签排最前：书签是用户显式标的，不该被某个恰好同名的
+                // 下级目录悄悄压掉（秒跳同理，见 decide_auto_jump）。
+                // 书签指向的就是树里那条时不重复列。
+                let q = scored_query.to_string();
+                let bookmarks = self.exact_name_projects(&q).unwrap_or_default();
+                for p in &bookmarks {
+                    self.rows.push(Row::Res(p.clone()));
+                }
                 for h in hits.into_iter().take(MAX_ROWS) {
+                    let is_bookmarked = h.tier == 0 && !bookmarks.is_empty() && {
+                        let path = self.base.join(&h.rel);
+                        bookmarks
+                            .iter()
+                            .filter_map(|p| p.path.as_ref())
+                            .any(|b| same_dir(b, &path))
+                    };
+                    if is_bookmarked {
+                        continue;
+                    }
                     let drillable = self.drillable.contains(&h.rel);
                     self.rows.push(Row::Dir {
                         rel: h.rel,
@@ -675,7 +868,8 @@ impl App {
             };
             self.drillable.clear();
             self.scanning = true;
-            self.spawn_full_walk();
+            // 列表已从全树切出，后台只补新基点的全树
+            self.spawn_full_walk(true);
         } else {
             self.restart_walk();
         }
@@ -694,7 +888,7 @@ impl App {
         };
         self.drillable.clear();
         self.scanning = true;
-        self.spawn_full_walk();
+        self.spawn_full_walk(false);
     }
 
     fn go_up(&mut self) {
@@ -720,6 +914,7 @@ impl App {
         use crossterm::event::{KeyCode as K, KeyModifiers as M};
         // Any key interaction cancels a pending background auto-jump.
         self.query_touched = true;
+        self.pending_auto = None;
         // 帮助层优先吃按键
         if self.help_open {
             match (code, mods) {
