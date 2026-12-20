@@ -156,9 +156,7 @@ impl History {
     }
 
     pub fn save_to(&mut self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        // 所在目录由 lock_exclusive 按需创建；目录已存在时只花一次 stat
         let _lock = crate::fsutil::lock_exclusive(path)?;
 
         // 读取磁盘上的最新 map（支持旧版裸 map 与新版带 version 的封装），与本次增量合并；
@@ -206,7 +204,9 @@ impl History {
         };
 
         let data = serde_json::to_vec(&envelope)?;
-        let res = crate::fsutil::write_atomic(path, &data, true);
+        // 不 fsync：这是每次跳转都会走的路径，fsync 占了直跳耗时的大头；
+        // 断电最多丢最后一次计数，下次到访补回来即可。rename 仍是原子的，文件不会写坏。
+        let res = crate::fsutil::write_atomic(path, &data, false);
         if res.is_ok() {
             // 保存成功后更新基准：同一实例再次 save 不会重复累加本次增量
             self.base = self.map.clone();
@@ -251,15 +251,13 @@ impl History {
             .keys()
             .filter_map(|abs| {
                 let path = path_from_key(abs).unwrap_or_else(|| PathBuf::from(abs));
-                if !path.is_dir() {
+                let bn = path.file_name()?.to_string_lossy().into_owned();
+                // 先比前缀再 stat：只有命中的那几条才需要确认目录还在
+                if !bn.to_lowercase().starts_with(prefix_lc) {
                     return None;
                 }
-                let bn = path.file_name()?.to_string_lossy().into_owned();
-                if bn.to_lowercase().starts_with(prefix_lc) {
-                    Some((self.frec_key_at(abs, now), bn, abs.clone()))
-                } else {
-                    None
-                }
+                path.is_dir()
+                    .then(|| (self.frec_key_at(abs, now), bn, abs.clone()))
             })
             .collect();
         v.sort_by(|a, b| {

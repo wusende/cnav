@@ -50,14 +50,24 @@ pub fn resolve_target(path: &Path) -> PathBuf {
     target
 }
 
+/// 目标所在目录（目标没有父目录时退回 `.`）；尚不存在时才创建。
+/// 每次落盘都会走到这里：目录早已存在时只花一次 stat，不去发注定 EEXIST 的 mkdir。
+fn ensure_parent(target: &Path) -> io::Result<PathBuf> {
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    if !fs::metadata(&parent).is_ok_and(|m| m.is_dir()) {
+        fs::create_dir_all(&parent)?;
+    }
+    Ok(parent)
+}
+
 /// 获取目标文件（解析 symlink 后）的排他 flock；锁随返回的 File 关闭释放。
 pub fn lock_exclusive(path: &Path) -> io::Result<File> {
     let target = resolve_target(path);
-    if let Some(parent) = target.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
+    ensure_parent(&target)?;
     let lock_path = lock_path_for(&target);
     let f = OpenOptions::new()
         .create(true)
@@ -81,12 +91,7 @@ pub fn lock_exclusive(path: &Path) -> io::Result<File> {
 /// 若目标是 symlink，则实际写入其解析后的目标文件。
 pub fn write_atomic(path: &Path, data: &[u8], sync: bool) -> io::Result<()> {
     let target = resolve_target(path);
-    let parent = target
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
-    fs::create_dir_all(&parent)?;
+    let parent = ensure_parent(&target)?;
     let file_name = target
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())

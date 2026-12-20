@@ -638,8 +638,9 @@ pub fn find_projects_from(path: &Path, q: &str) -> Result<Vec<Project>> {
                 score,
             }
         })
-        .filter(|p| p.path.as_ref().is_some_and(|d| d.is_dir()))
+        // 先按分数筛再 stat：不命中的条目不必确认目录还在（每次 TAB 补全都会走到这里）
         .filter(|p| q.is_empty() || p.score > 0.0)
+        .filter(|p| p.path.as_ref().is_some_and(|d| d.is_dir()))
         .collect();
     projects.sort_by(|a, b| {
         b.score
