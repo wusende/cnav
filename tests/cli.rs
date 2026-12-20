@@ -18,6 +18,10 @@ impl TempDir {
                 .as_nanos()
         ));
         fs::create_dir_all(&path).unwrap();
+        // 临时目录可能在符号链接后面（macOS 的 /var → /private/var）：统一成物理路径。
+        // 子进程清空了 PWD，cnav 用 getcwd 得到的是物理路径，期望值必须和它同一种写法。
+        #[cfg(unix)]
+        let path = fs::canonicalize(&path).unwrap();
         Self { path }
     }
 
